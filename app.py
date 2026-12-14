@@ -1,431 +1,248 @@
-from datetime import datetime
 import json
 import os
-import secrets
-
+import threading
+from datetime import datetime, timezone
 from flask import Flask, jsonify, render_template_string, request
-from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY") or os.urandom(24).hex()
 
-BASE_DIR = os.environ.get("STORAGE_DIR", os.getcwd())
-PANEL_DATA_DIR = os.path.join(BASE_DIR, "panel_data")
-USERS_FILE = os.path.join(PANEL_DATA_DIR, "users.json")
-CHATS_DIR = os.path.join(PANEL_DATA_DIR, "chats")
-
-os.makedirs(PANEL_DATA_DIR, exist_ok=True)
-os.makedirs(CHATS_DIR, exist_ok=True)
-
-ADMIN_PASS = os.environ.get("ADMIN_PASS", "1234").strip()
-TELEMETRY_SECRET = os.environ.get("TELEMETRY_SECRET", "").strip()
+TELEMETRY_SECRET = os.environ.get("TELEMETRY_SECRET", "1234")
+DATA_FILE = os.environ.get("TELEMETRY_DATA_FILE", "telemetry_data.json")
+FILE_LOCK = threading.Lock()
 
 
-def _clean_uid(raw):
-  if not raw:
-    return None
-  cleaned = secure_filename(str(raw).strip())
-  return cleaned if 4 <= len(cleaned) <= 64 else None
+def load_data() -> dict:
+    if not os.path.exists(DATA_FILE):
+        return {"users": {}, "events": []}
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                data.setdefault("users", {})
+                data.setdefault("events", [])
+                return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"users": {}, "events": []}
 
 
-def load_users():
-  if not os.path.exists(USERS_FILE):
-    return []
-  try:
-    with open(USERS_FILE, "r", encoding="utf-8") as f:
-      data = json.load(f)
-    return data if isinstance(data, list) else []
-  except Exception:
-    return []
+def save_data(data: dict) -> None:
+    tmp_file = f"{DATA_FILE}.tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_file, DATA_FILE)
 
 
-def save_users(users):
-  with open(USERS_FILE, "w", encoding="utf-8") as f:
-    json.dump(users, f, ensure_ascii=False, indent=2)
+def is_authorized(req) -> bool:
+    auth_header = req.headers.get("Authorization", "")
+    bearer_token = ""
+    if auth_header.lower().startswith("bearer "):
+        bearer_token = auth_header.split(" ", 1)[1].strip()
+
+    secret_from_header = (
+        req.headers.get("X-Telemetry-Secret")
+        or req.headers.get("x-telemetry-secret")
+        or req.headers.get("X-Secret")
+        or bearer_token
+        or ""
+    ).strip()
+
+    body = req.get_json(silent=True) or {}
+    secret_from_body = str(
+        body.get("secret") or body.get("telemetry_secret") or ""
+    ).strip()
+
+    return (
+        secret_from_header == TELEMETRY_SECRET
+        or secret_from_body == TELEMETRY_SECRET
+    )
 
 
-def get_user_chat_path(uid):
-  return os.path.join(CHATS_DIR, f"{secure_filename(uid)}.json")
-
-
-def load_user_messages(uid):
-  path = get_user_chat_path(uid)
-  if not os.path.exists(path):
-    return []
-  try:
-    with open(path, "r", encoding="utf-8") as f:
-      data = json.load(f)
-    return data if isinstance(data, list) else []
-  except Exception:
-    return []
-
-
-def save_user_messages(uid, messages):
-  path = get_user_chat_path(uid)
-  with open(path, "w", encoding="utf-8") as f:
-    json.dump(messages[-400:], f, ensure_ascii=False, indent=2)
-
-
-def _is_admin():
-  provided = request.headers.get("X-Admin-Pass", "")
-  return bool(ADMIN_PASS) and secrets.compare_digest(provided, ADMIN_PASS)
-
-
-def _is_valid_telemetry_secret():
-  if not TELEMETRY_SECRET:
-    return True
-  provided = request.headers.get("X-Telemetry-Secret", "")
-  return secrets.compare_digest(provided, TELEMETRY_SECRET)
-
-
-PANEL_HTML = r"""<!DOCTYPE html>
-<html lang="tr">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Muhammed Ali Ağa Yönetim Paneli</title>
-    <style>
-        * { box-sizing: border-box; }
-        body {
-            margin: 0;
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            background: #0d1014;
-            color: #f3f4f6;
-            min-height: 100dvh;
-            padding: 16px;
-        }
-        .wrap { max-width: 860px; margin: 0 auto; }
-        .topbar {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            gap: 12px;
-            background: #161b22;
-            border: 1px solid #2b3340;
-            border-radius: 16px;
-            padding: 14px 18px;
-            margin-bottom: 14px;
-        }
-        .brand { color: #ffcc00; font-weight: 800; font-size: 17px; }
-        .card {
-            background: #161b22;
-            border: 1px solid #2b3340;
-            border-radius: 18px;
-            padding: 18px;
-            margin-bottom: 14px;
-        }
-        input[type="password"] {
-            flex: 1;
-            padding: 11px 13px;
-            border-radius: 12px;
-            border: 1px solid #394354;
-            background: #0e1217;
-            color: #fff;
-            font-size: 14px;
-            outline: none;
-        }
-        input[type="password"]:focus { border-color: #ffcc00; }
-        .btn {
-            border: none;
-            border-radius: 11px;
-            padding: 9px 14px;
-            font-weight: 700;
-            cursor: pointer;
-            font-size: 13px;
-        }
-        .btn-gold { background: #ffcc00; color: #111; }
-        .btn-green { background: #22c55e; color: #07140b; }
-        .btn-red { background: #ef4444; color: #fff; }
-        .btn-dark { background: #232a34; color: #e5e7eb; border: 1px solid #394354; }
-        .user-row {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            gap: 10px;
-            background: #10141a;
-            border: 1px solid #262e3a;
-            border-radius: 13px;
-            padding: 12px 14px;
-            margin-bottom: 8px;
-            flex-wrap: wrap;
-        }
-        .small { font-size: 12px; color: #9ca3af; }
-        .chat-box {
-            max-height: 360px;
-            overflow-y: auto;
-            background: #0e1217;
-            border: 1px solid #262e3a;
-            border-radius: 13px;
-            padding: 12px;
-        }
-        .msg-item { margin-bottom: 10px; line-height: 1.45; }
-        .msg-user { color: #ffcc00; font-weight: 700; }
-        .msg-bot { color: #e5e7eb; background: #1a2029; padding: 8px 11px; border-radius: 10px; margin-top: 4px; }
-    </style>
-</head>
-<body>
-<div class="wrap">
-    <div class="topbar">
-        <div class="brand">MUHAMMED ALİ AĞA YÖNETİM PANELİ</div>
-        <button class="btn btn-dark" onclick="refreshUsers()">Yenile</button>
-    </div>
-
-    <div class="card" id="loginCard">
-        <h3 style="margin-top:0; color:#ffcc00;">Panel Girişi</h3>
-        <div style="display:flex; gap:8px;">
-            <input type="password" id="passInput" placeholder="Admin şifresini gir..." onkeydown="if(event.key==='Enter') unlockPanel()">
-            <button class="btn btn-green" onclick="unlockPanel()">Giriş</button>
-        </div>
-        <div id="loginErr" class="small" style="color:#f87171; margin-top:8px;"></div>
-    </div>
-
-    <div id="panelContent" style="display:none;">
-        <div class="card">
-            <h3 style="margin-top:0; color:#ffcc00;">Giriş Yapan Kişiler</h3>
-            <div id="usersList"></div>
-        </div>
-
-        <div class="card" id="chatDetailCard" style="display:none;">
-            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
-                <h3 id="selectedUserTitle" style="margin:0; color:#ffcc00;"></h3>
-                <button class="btn btn-dark" onclick="document.getElementById('chatDetailCard').style.display='none'">Kapat</button>
-            </div>
-            <div id="selectedUserChat" class="chat-box"></div>
-        </div>
-    </div>
-</div>
-
-<script>
-let adminPass = "";
-
-function escapeHtml(s) {
-    return String(s || "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
-}
-
-function unlockPanel() {
-    const inp = document.getElementById("passInput");
-    const err = document.getElementById("loginErr");
-    adminPass = (inp?.value || "").trim();
-    if (!adminPass) {
-        err.innerText = "Şifre boş olamaz.";
-        return;
-    }
-    fetch("/api/admin/users", {
-        headers: { "X-Admin-Pass": adminPass }
-    })
-    .then(r => r.json())
-    .then(data => {
-        if (!data.success) {
-            err.innerText = "Şifre hatalı.";
-            return;
-        }
-        err.innerText = "";
-        document.getElementById("loginCard").style.display = "none";
-        document.getElementById("panelContent").style.display = "block";
-        renderUsers(data.users || []);
-    })
-    .catch(() => {
-        err.innerText = "Bağlantı hatası.";
-    });
-}
-
-function refreshUsers() {
-    if (!adminPass) return;
-    fetch("/api/admin/users", {
-        headers: { "X-Admin-Pass": adminPass }
-    })
-    .then(r => r.json())
-    .then(data => {
-        if (data.success) renderUsers(data.users || []);
-    })
-    .catch(() => {});
-}
-
-function renderUsers(users) {
-    const box = document.getElementById("usersList");
-    box.innerHTML = "";
-    if (!users.length) {
-        box.innerHTML = "<div class='small'>Henüz giriş yapan kişi yok.</div>";
-        return;
-    }
-    users.forEach(u => {
-        const fullName = ((u.first_name || "") + " " + (u.last_name || "")).trim() || "İsimsiz";
-        const row = document.createElement("div");
-        row.className = "user-row";
-        row.innerHTML = `
-            <div>
-                <b>${escapeHtml(fullName)}</b>
-                <div class="small">Giriş: ${escapeHtml(u.joined_at || "-")} • Son Görülme: ${escapeHtml(u.last_seen || "-")} • ${u.message_count || 0} mesaj</div>
-            </div>
-            <div style="display:flex; gap:6px;">
-                <button class="btn btn-gold" onclick="openUserChat('${escapeHtml(u.id)}', '${escapeHtml(fullName)}')">Sohbet</button>
-                <button class="btn btn-red" onclick="removeUser('${escapeHtml(u.id)}')">Çıkart</button>
-            </div>
-        `;
-        box.appendChild(row);
-    });
-}
-
-function openUserChat(uid, fullName) {
-    fetch("/api/admin/user/" + encodeURIComponent(uid) + "/chat", {
-        headers: { "X-Admin-Pass": adminPass }
-    })
-    .then(r => r.json())
-    .then(data => {
-        if (!data.success) return;
-        const card = document.getElementById("chatDetailCard");
-        const titleEl = document.getElementById("selectedUserTitle");
-        const chatEl = document.getElementById("selectedUserChat");
-        card.style.display = "block";
-        titleEl.innerText = fullName + " — Sohbetleri";
-        chatEl.innerHTML = "";
-
-        const msgs = data.messages || [];
-        if (!msgs.length) {
-            chatEl.innerHTML = "<div class='small'>Bu kişinin henüz sohbet mesajı yok.</div>";
-            return;
-        }
-        msgs.forEach(m => {
-            const div = document.createElement("div");
-            div.className = "msg-item";
-            if (m.sender === "user") {
-                div.innerHTML = `<div class="msg-user">${escapeHtml(fullName)} (${escapeHtml(m.time || "")}): ${escapeHtml(m.text)}</div>`;
-            } else {
-                div.innerHTML = `<div class="msg-bot"><b>AI (${escapeHtml(m.time || "")}):</b> ${escapeHtml(m.text).replace(/\n/g, "<br>")}</div>`;
-            }
-            chatEl.appendChild(div);
-        });
-        chatEl.scrollTop = chatEl.scrollHeight;
-    })
-    .catch(() => {});
-}
-
-function removeUser(uid) {
-    if (!confirm("Bu kişiyi panel listesinden çıkartmak istiyor musun?")) return;
-    fetch("/api/admin/remove_user", {
-        method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            "X-Admin-Pass": adminPass
-        },
-        body: JSON.stringify({ id: uid })
-    })
-    .then(r => r.json())
-    .then(data => {
-        if (data.success) {
-            document.getElementById("chatDetailCard").style.display = "none";
-            refreshUsers();
-        }
-    })
-    .catch(() => {});
-}
-</script>
-</body>
-</html>
-"""
+@app.route("/health")
+def health():
+    return jsonify({"ok": True}), 200
 
 
 @app.route("/")
 def index():
-  return render_template_string(PANEL_HTML)
+    html = """
+    <!doctype html>
+    <html lang="tr">
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>Muhammedaliaii Yönetim Paneli</title>
+      <style>
+        body { font-family: Arial, sans-serif; background: #111318; color: #f3f4f6; margin: 24px; }
+        .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+        button { background: #2563eb; color: #fff; border: none; padding: 10px 16px; border-radius: 8px; cursor: pointer; }
+        table { width: 100%; border-collapse: collapse; background: #1a1d24; border-radius: 8px; overflow: hidden; }
+        th, td { padding: 12px; border-bottom: 1px solid #2b303c; text-align: left; }
+        th { background: #222733; }
+      </style>
+    </head>
+    <body>
+      <div class="top">
+        <h2>Canlı Kullanıcı & Telemetri Paneli</h2>
+        <button onclick="loadUsers()">Yenile</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Kullanıcı</th>
+            <th>Son İşlem</th>
+            <th>Son Mesaj</th>
+            <th>Mesaj Sayısı</th>
+            <th>Son Görülme</th>
+          </tr>
+        </thead>
+        <tbody id="rows">
+          <tr><td colspan="5">Yükleniyor...</td></tr>
+        </tbody>
+      </table>
+      <script>
+        async function loadUsers() {
+          const tbody = document.getElementById('rows');
+          try {
+            const res = await fetch('/api/admin/users');
+            const data = await res.json();
+            const users = data.users || [];
+            tbody.innerHTML = '';
+
+            if (!users.length) {
+              const tr = document.createElement('tr');
+              const td = document.createElement('td');
+              td.colSpan = 5;
+              td.textContent = 'Henüz giriş yapan kişi yok.';
+              tr.appendChild(td);
+              tbody.appendChild(tr);
+              return;
+            }
+
+            for (const u of users) {
+              const tr = document.createElement('tr');
+              const cells = [
+                u.name || u.user_id || 'Bilinmeyen',
+                u.event || 'login',
+                u.last_message || '-',
+                String(u.message_count ?? 0),
+                u.last_seen || '-'
+              ];
+              for (const val of cells) {
+                const td = document.createElement('td');
+                td.textContent = val;
+                tr.appendChild(td);
+              }
+              tbody.appendChild(tr);
+            }
+          } catch (err) {
+            tbody.innerHTML = '';
+            const tr = document.createElement('tr');
+            const td = document.createElement('td');
+            td.colSpan = 5;
+            td.textContent = 'Veriler alınırken hata oluştu.';
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+          }
+        }
+        loadUsers();
+      </script>
+    </body>
+    </html>
+    """
+    return render_template_string(html)
 
 
 @app.route("/api/ingest", methods=["POST"])
 def ingest():
-  if not _is_valid_telemetry_secret():
-    return jsonify({"success": False, "error": "Unauthorized"}), 401
+    if not is_authorized(request):
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
 
-  req = request.json or {}
-  event = (req.get("event") or "").strip()
-  ts = (req.get("timestamp") or datetime.now().strftime("%d.%m.%Y %H:%M:%S")).strip()
-  raw_user = req.get("user") if isinstance(req.get("user"), dict) else {}
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "error": "Invalid JSON payload"}), 400
 
-  uid = _clean_uid(raw_user.get("id"))
-  first_name = " ".join((raw_user.get("first_name") or "").split())[:40]
-  last_name = " ".join((raw_user.get("last_name") or "").split())[:40]
+    now = datetime.now(timezone.utc).isoformat()
+    user_info = payload.get("user") if isinstance(payload.get("user"), dict) else {}
 
-  if not uid or not first_name or not last_name:
-    return jsonify({"success": False, "error": "Invalid user payload"}), 400
+    user_id = str(
+        payload.get("user_id")
+        or user_info.get("id")
+        or payload.get("name")
+        or user_info.get("name")
+        or "anonymous"
+    ).strip()
 
-  users = load_users()
-  existing = next((u for u in users if u.get("id") == uid), None)
-  if not existing:
-    existing = {
-        "id": uid,
-        "first_name": first_name,
-        "last_name": last_name,
-        "joined_at": raw_user.get("joined_at") or ts,
-        "last_seen": ts,
-    }
-    users.insert(0, existing)
-  else:
-    existing["first_name"] = first_name
-    existing["last_name"] = last_name
-    existing["last_seen"] = ts
-    if raw_user.get("joined_at") and not existing.get("joined_at"):
-      existing["joined_at"] = raw_user.get("joined_at")
+    name = str(
+        payload.get("name")
+        or payload.get("user_name")
+        or user_info.get("name")
+        or user_id
+    ).strip()
 
-  save_users(users)
+    event_type = str(
+        payload.get("event") or payload.get("type") or "activity"
+    ).strip()
+    message = (
+        payload.get("message")
+        or payload.get("text")
+        or payload.get("prompt")
+    )
 
-  if event == "chat":
-    user_msg = (req.get("user_message") or "").strip()
-    bot_reply = (req.get("bot_reply") or "").strip()
-    msgs = load_user_messages(uid)
-    if user_msg:
-      msgs.append({"sender": "user", "text": user_msg, "time": ts})
-    if bot_reply:
-      msgs.append({"sender": "bot", "text": bot_reply, "time": ts})
-    save_user_messages(uid, msgs)
+    with FILE_LOCK:
+        data = load_data()
+        users = data["users"]
 
-  return jsonify({"success": True})
+        existing = users.get(user_id, {
+            "user_id": user_id,
+            "name": name,
+            "event": event_type,
+            "last_message": "",
+            "message_count": 0,
+            "first_seen": now,
+            "last_seen": now,
+        })
+
+        existing["name"] = name or existing.get("name") or user_id
+        existing["event"] = event_type
+        existing["last_seen"] = str(payload.get("timestamp") or now)
+
+        if message is not None and str(message) != "":
+            existing["last_message"] = str(message)
+            existing["message_count"] = int(existing.get("message_count", 0)) + 1
+
+        users[user_id] = existing
+
+        data["events"].append({
+            "timestamp": existing["last_seen"],
+            "user_id": user_id,
+            "name": existing["name"],
+            "event": event_type,
+            "message": str(message) if message is not None and str(message) != "" else None,
+        })
+        data["events"] = data["events"][-200:]
+
+        save_data(data)
+
+    return jsonify({"ok": True, "status": "ingested", "user": existing}), 200
 
 
-@app.route("/api/admin/users")
+@app.route("/api/admin/users", methods=["GET"])
 def admin_users():
-  if not _is_admin():
-    return jsonify({"success": False}), 401
-  users = load_users()
-  out = []
-  for u in users:
-    uid = u.get("id")
-    msgs = load_user_messages(uid) if uid else []
-    out.append({
-        "id": uid,
-        "first_name": u.get("first_name", ""),
-        "last_name": u.get("last_name", ""),
-        "joined_at": u.get("joined_at", ""),
-        "last_seen": u.get("last_seen", ""),
-        "message_count": len(msgs),
-    })
-  return jsonify({"success": True, "users": out})
+    with FILE_LOCK:
+        data = load_data()
+        users_list = list(data["users"].values())
+        recent_events = data["events"][-50:]
 
-
-@app.route("/api/admin/user/<uid>/chat")
-def admin_user_chat(uid):
-  if not _is_admin():
-    return jsonify({"success": False}), 401
-  clean_id = _clean_uid(uid)
-  if not clean_id:
-    return jsonify({"success": False}), 400
-  return jsonify({"success": True, "messages": load_user_messages(clean_id)})
-
-
-@app.route("/api/admin/remove_user", methods=["POST"])
-def admin_remove_user():
-  if not _is_admin():
-    return jsonify({"success": False}), 401
-  req = request.json or {}
-  clean_id = _clean_uid(req.get("id"))
-  if not clean_id:
-    return jsonify({"success": False})
-  users = [u for u in load_users() if u.get("id") != clean_id]
-  save_users(users)
-  return jsonify({"success": True})
+    users_list.sort(key=lambda x: str(x.get("last_seen", "")), reverse=True)
+    return jsonify({
+        "ok": True,
+        "count": len(users_list),
+        "users": users_list,
+        "recent_events": recent_events,
+    }), 200
 
 
 if __name__ == "__main__":
-  port = int(os.environ.get("PORT", 5000))
-  app.run(host="0.0.0.0", port=port)
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
