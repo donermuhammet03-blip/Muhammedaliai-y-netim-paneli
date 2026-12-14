@@ -1,98 +1,55 @@
 from datetime import datetime
 import json
 import os
-import uuid
+import secrets
 
-from flask import (
-    Flask,
-    jsonify,
-    make_response,
-    redirect,
-    render_template_string,
-    request,
-    session,
-    url_for,
-)
-import requests
+from flask import Flask, jsonify, render_template_string, request
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or os.urandom(24).hex()
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 BASE_DIR = os.environ.get("STORAGE_DIR", os.getcwd())
-DATA_DIR = os.path.join(BASE_DIR, "site_data")
-CHATS_ROOT = os.path.join(DATA_DIR, "chats")
-MEMBERS_FILE = os.path.join(DATA_DIR, "members.json")
+PANEL_DATA_DIR = os.path.join(BASE_DIR, "panel_data")
+USERS_FILE = os.path.join(PANEL_DATA_DIR, "users.json")
+CHATS_DIR = os.path.join(PANEL_DATA_DIR, "chats")
 
-os.makedirs(CHATS_ROOT, exist_ok=True)
+os.makedirs(PANEL_DATA_DIR, exist_ok=True)
+os.makedirs(CHATS_DIR, exist_ok=True)
 
-ADMIN_PASS = os.environ.get("ADMIN_PASS", "1234")
-GROQ_API_KEYS = [
-    k.strip() for k in os.environ.get("GROQ_API_KEYS", "").split(",") if k.strip()
-]
-
-MEMBER_COOKIE = "ma_site_member_id"
+ADMIN_PASS = os.environ.get("ADMIN_PASS", "1234").strip()
+TELEMETRY_SECRET = os.environ.get("TELEMETRY_SECRET", "").strip()
 
 
-def _clean_id(raw):
+def _clean_uid(raw):
   if not raw:
     return None
   cleaned = secure_filename(str(raw).strip())
   return cleaned if 4 <= len(cleaned) <= 64 else None
 
 
-def load_members():
-  if not os.path.exists(MEMBERS_FILE):
+def load_users():
+  if not os.path.exists(USERS_FILE):
     return []
   try:
-    with open(MEMBERS_FILE, "r", encoding="utf-8") as f:
+    with open(USERS_FILE, "r", encoding="utf-8") as f:
       data = json.load(f)
     return data if isinstance(data, list) else []
   except Exception:
     return []
 
 
-def save_members(members):
-  with open(MEMBERS_FILE, "w", encoding="utf-8") as f:
-    json.dump(members, f, ensure_ascii=False, indent=2)
+def save_users(users):
+  with open(USERS_FILE, "w", encoding="utf-8") as f:
+    json.dump(users, f, ensure_ascii=False, indent=2)
 
 
-def find_member(member_id):
-  cid = _clean_id(member_id)
-  if not cid:
-    return None
-  for m in load_members():
-    if m.get("id") == cid:
-      return m
-  return None
+def get_user_chat_path(uid):
+  return os.path.join(CHATS_DIR, f"{secure_filename(uid)}.json")
 
 
-def get_current_member():
-  mid = (
-      _clean_id(session.get("member_id"))
-      or _clean_id(request.cookies.get(MEMBER_COOKIE))
-      or _clean_id(request.headers.get("X-Member-Id"))
-  )
-  if not mid and request.is_json:
-    try:
-      mid = _clean_id((request.json or {}).get("member_id"))
-    except Exception:
-      mid = None
-  member = find_member(mid)
-  if member:
-    session["member_id"] = member["id"]
-  return member
-
-
-def get_member_chat_path(member_id):
-  m_dir = os.path.join(CHATS_ROOT, secure_filename(member_id))
-  os.makedirs(m_dir, exist_ok=True)
-  return os.path.join(m_dir, "history.json")
-
-
-def load_member_messages(member_id):
-  path = get_member_chat_path(member_id)
+def load_user_messages(uid):
+  path = get_user_chat_path(uid)
   if not os.path.exists(path):
     return []
   try:
@@ -103,94 +60,71 @@ def load_member_messages(member_id):
     return []
 
 
-def save_member_messages(member_id, messages):
-  path = get_member_chat_path(member_id)
+def save_user_messages(uid, messages):
+  path = get_user_chat_path(uid)
   with open(path, "w", encoding="utf-8") as f:
-    json.dump(messages[-200:], f, ensure_ascii=False, indent=2)
+    json.dump(messages[-400:], f, ensure_ascii=False, indent=2)
 
 
-def generate_ai_reply(member, prompt_text, history):
-  full_name = f"{member.get('first_name', '')} {member.get('last_name', '')}".strip()
-  system_msg = (
-      f"Sen Muhammed Ali'nin yapay zeka asistanısın. Şu an seninle konuşan"
-      f" kayıtlı kişi: {full_name}. Türkçe, samimi, net ve yardımcı cevap ver."
-      " Her cümlenin sonunda 'Reis' kelimesini kullan."
-  )
-
-  if not GROQ_API_KEYS:
-    return (
-        f"Selam {full_name}, API anahtarı henüz eklenmemiş ama mesajını aldım:"
-        f" '{prompt_text}'. Render ayarlarına GROQ_API_KEYS eklersen tam motor"
-        " devreye girer Reis!"
-    )
-
-  msgs = [{"role": "system", "content": system_msg}]
-  for h in history[-10:]:
-    role = "user" if h.get("sender") == "user" else "assistant"
-    txt = str(h.get("text", "")).strip()
-    if txt:
-      msgs.append({"role": role, "content": txt[:1000]})
-  msgs.append({"role": "user", "content": prompt_text})
-
-  for key in GROQ_API_KEYS:
-    try:
-      resp = requests.post(
-          "https://api.groq.com/openai/v1/chat/completions",
-          headers={
-              "Authorization": f"Bearer {key}",
-              "Content-Type": "application/json",
-          },
-          json={
-              "model": "openai/gpt-oss-20b",
-              "messages": msgs,
-              "temperature": 0.6,
-              "max_tokens": 1024,
-          },
-          timeout=25,
-      )
-      if resp.status_code == 200:
-        reply = resp.json()["choices"][0]["message"]["content"].strip()
-        if "reis" not in reply.lower():
-          reply += " Reis"
-        return reply
-    except Exception as e:
-      print("Groq hatası:", e)
-
-  return (
-      f"Kusura bakma {full_name}, bağlantı tarafında ufak bir aksaklık oldu"
-      " ama buradayım Reis!"
-  )
+def _is_admin():
+  provided = request.headers.get("X-Admin-Pass", "")
+  return bool(ADMIN_PASS) and secrets.compare_digest(provided, ADMIN_PASS)
 
 
-HTML_PAGE = r"""<!DOCTYPE html>
+def _is_valid_telemetry_secret():
+  if not TELEMETRY_SECRET:
+    return True
+  provided = request.headers.get("X-Telemetry-Secret", "")
+  return secrets.compare_digest(provided, TELEMETRY_SECRET)
+
+
+PANEL_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>🦁 Muhammed Ali AI - Üyeli Sohbet</title>
+    <title>Muhammed Ali Ağa Yönetim Paneli</title>
     <style>
         * { box-sizing: border-box; }
         body {
             margin: 0;
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            background: #101214;
+            background: #0d1014;
             color: #f3f4f6;
             min-height: 100dvh;
-            padding: 14px;
+            padding: 16px;
         }
-        .wrap { max-width: 780px; margin: 0 auto; }
+        .wrap { max-width: 860px; margin: 0 auto; }
         .topbar {
             display: flex;
             justify-content: space-between;
             align-items: center;
-            gap: 10px;
-            background: #181c20;
-            border: 1px solid #2b3138;
+            gap: 12px;
+            background: #161b22;
+            border: 1px solid #2b3340;
             border-radius: 16px;
-            padding: 12px 16px;
+            padding: 14px 18px;
             margin-bottom: 14px;
         }
-        .brand { font-weight: 800; font-size: 16px; color: #ffcc00; }
+        .brand { color: #ffcc00; font-weight: 800; font-size: 17px; }
+        .card {
+            background: #161b22;
+            border: 1px solid #2b3340;
+            border-radius: 18px;
+            padding: 18px;
+            margin-bottom: 14px;
+        }
+        input[type="password"] {
+            flex: 1;
+            padding: 11px 13px;
+            border-radius: 12px;
+            border: 1px solid #394354;
+            background: #0e1217;
+            color: #fff;
+            font-size: 14px;
+            outline: none;
+        }
+        input[type="password"]:focus { border-color: #ffcc00; }
         .btn {
             border: none;
             border-radius: 11px;
@@ -198,318 +132,196 @@ HTML_PAGE = r"""<!DOCTYPE html>
             font-weight: 700;
             cursor: pointer;
             font-size: 13px;
-            text-decoration: none;
-            display: inline-block;
         }
         .btn-gold { background: #ffcc00; color: #111; }
-        .btn-green { background: #22c55e; color: #08150c; }
+        .btn-green { background: #22c55e; color: #07140b; }
         .btn-red { background: #ef4444; color: #fff; }
-        .btn-dark { background: #262c33; color: #e5e7eb; border: 1px solid #3a424c; }
-
-        .card {
-            background: #181c20;
-            border: 1px solid #2b3138;
-            border-radius: 18px;
-            padding: 18px;
-            margin-bottom: 14px;
-        }
-        .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-        @media (max-width: 600px) { .grid-2 { grid-template-columns: 1fr; } }
-
-        input[type="text"], input[type="password"] {
-            width: 100%;
-            padding: 11px 13px;
-            border-radius: 12px;
-            border: 1px solid #363e47;
-            background: #101316;
-            color: #fff;
-            font-size: 14px;
-            outline: none;
-        }
-        input:focus { border-color: #ffcc00; }
-
-        #chatBox {
-            height: 52dvh;
-            min-height: 240px;
-            overflow-y: auto;
-            background: #111417;
-            border: 1px solid #282e35;
-            border-radius: 14px;
-            padding: 12px;
-            margin-bottom: 10px;
-        }
-        .msg-u { color: #ffcc00; font-weight: 700; margin-bottom: 10px; }
-        .msg-b {
-            background: #1e242b;
-            border-left: 4px solid #ffcc00;
-            border-radius: 12px;
-            padding: 10px 12px;
-            margin-bottom: 10px;
-            line-height: 1.45;
-        }
-        .send-row { display: flex; gap: 8px; }
-        .member-row {
+        .btn-dark { background: #232a34; color: #e5e7eb; border: 1px solid #394354; }
+        .user-row {
             display: flex;
             justify-content: space-between;
             align-items: center;
             gap: 10px;
-            background: #121519;
-            border: 1px solid #2a3038;
+            background: #10141a;
+            border: 1px solid #262e3a;
             border-radius: 13px;
-            padding: 11px 14px;
+            padding: 12px 14px;
             margin-bottom: 8px;
+            flex-wrap: wrap;
         }
         .small { font-size: 12px; color: #9ca3af; }
+        .chat-box {
+            max-height: 360px;
+            overflow-y: auto;
+            background: #0e1217;
+            border: 1px solid #262e3a;
+            border-radius: 13px;
+            padding: 12px;
+        }
+        .msg-item { margin-bottom: 10px; line-height: 1.45; }
+        .msg-user { color: #ffcc00; font-weight: 700; }
+        .msg-bot { color: #e5e7eb; background: #1a2029; padding: 8px 11px; border-radius: 10px; margin-top: 4px; }
     </style>
 </head>
 <body>
 <div class="wrap">
     <div class="topbar">
-        <div class="brand">🦁 MUHAMMED ALİ AI</div>
-        <div style="display:flex; gap:8px; align-items:center;">
-            <span id="activeMemberBadge" class="small"></span>
-            <button class="btn btn-dark" onclick="showAdminView()">👑 Admin</button>
-            <button class="btn btn-red" id="logoutBtn" style="display:none;" onclick="logoutMember()">Çıkış</button>
-        </div>
+        <div class="brand">MUHAMMED ALİ AĞA YÖNETİM PANELİ</div>
+        <button class="btn btn-dark" onclick="refreshUsers()">Yenile</button>
     </div>
 
-    <div class="card" id="registerCard">
-        <h2 style="margin-top:0; color:#ffcc00;">Kayıt &amp; Giriş</h2>
-        <p class="small">Adını ve soyadını yazıp tuşa bastığın anda sisteme kaydedilirsin.</p>
-        <div class="grid-2" style="margin-bottom:10px;">
-            <input type="text" id="firstNameInput" placeholder="Adın">
-            <input type="text" id="lastNameInput" placeholder="Soyadın">
+    <div class="card" id="loginCard">
+        <h3 style="margin-top:0; color:#ffcc00;">Panel Girişi</h3>
+        <div style="display:flex; gap:8px;">
+            <input type="password" id="passInput" placeholder="Admin şifresini gir..." onkeydown="if(event.key==='Enter') unlockPanel()">
+            <button class="btn btn-green" onclick="unlockPanel()">Giriş</button>
         </div>
-        <button class="btn btn-gold" style="width:100%;" onclick="registerMember()">✅ Ad Soyad Kaydet ve Giriş Yap</button>
-        <div id="authMsg" class="small" style="margin-top:8px; color:#f87171;"></div>
+        <div id="loginErr" class="small" style="color:#f87171; margin-top:8px;"></div>
     </div>
 
-    <div class="card" id="chatCard" style="display:none;">
-        <div id="chatBox"></div>
-        <div class="send-row">
-            <input type="text" id="msgInput" placeholder="Mesajını yaz Reis..." onkeydown="if(event.key==='Enter') sendMessage()">
-            <button class="btn btn-gold" onclick="sendMessage()">Gönder</button>
+    <div id="panelContent" style="display:none;">
+        <div class="card">
+            <h3 style="margin-top:0; color:#ffcc00;">Giriş Yapan Kişiler</h3>
+            <div id="usersList"></div>
         </div>
-    </div>
 
-    <div class="card" id="adminCard" style="display:none;">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-            <h2 style="margin:0; color:#ffcc00;">👑 Kayıtlı Kişiler &amp; Sohbetler</h2>
-            <button class="btn btn-dark" onclick="closeAdminView()">← Geri</button>
-        </div>
-        <div id="adminLoginBox" style="display:flex; gap:8px; margin-bottom:12px;">
-            <input type="password" id="adminPassInput" placeholder="Admin şifresi">
-            <button class="btn btn-green" onclick="loadAdminMembers()">Aç</button>
-        </div>
-        <div id="adminMembersList"></div>
-        <div id="adminSelectedChat" style="display:none; margin-top:14px;">
-            <h3 id="adminChatTitle" style="color:#ffcc00; margin-bottom:8px;"></h3>
-            <div id="adminChatMessages" style="max-height:280px; overflow-y:auto; background:#111417; padding:12px; border-radius:12px; border:1px solid #282e35;"></div>
+        <div class="card" id="chatDetailCard" style="display:none;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
+                <h3 id="selectedUserTitle" style="margin:0; color:#ffcc00;"></h3>
+                <button class="btn btn-dark" onclick="document.getElementById('chatDetailCard').style.display='none'">Kapat</button>
+            </div>
+            <div id="selectedUserChat" class="chat-box"></div>
         </div>
     </div>
 </div>
 
 <script>
-let currentMember = null;
-let adminPassword = "";
-
-function setMemberUI(member) {
-    currentMember = member;
-    const regCard = document.getElementById("registerCard");
-    const chatCard = document.getElementById("chatCard");
-    const badge = document.getElementById("activeMemberBadge");
-    const logoutBtn = document.getElementById("logoutBtn");
-
-    if (member) {
-        regCard.style.display = "none";
-        chatCard.style.display = "block";
-        logoutBtn.style.display = "inline-block";
-        badge.innerText = member.first_name + " " + member.last_name;
-        renderMessages(member.messages || []);
-    } else {
-        regCard.style.display = "block";
-        chatCard.style.display = "none";
-        logoutBtn.style.display = "none";
-        badge.innerText = "";
-    }
-}
+let adminPass = "";
 
 function escapeHtml(s) {
-    return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return String(s || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
 }
 
-function renderMessages(list) {
-    const box = document.getElementById("chatBox");
-    box.innerHTML = "";
-    (list || []).forEach(m => {
-        const div = document.createElement("div");
-        if (m.sender === "user") {
-            div.className = "msg-u";
-            div.innerHTML = "Sen: " + escapeHtml(m.text);
-        } else {
-            div.className = "msg-b";
-            div.innerHTML = "<b>MUHAMMED ALİ AI:</b> " + escapeHtml(m.text).replace(/\n/g, "<br>");
-        }
-        box.appendChild(div);
-    });
-    box.scrollTop = box.scrollHeight;
-}
-
-function registerMember() {
-    const first_name = document.getElementById("firstNameInput").value.trim();
-    const last_name = document.getElementById("lastNameInput").value.trim();
-    const msgEl = document.getElementById("authMsg");
-    if (!first_name || !last_name) {
-        msgEl.innerText = "Lütfen ad ve soyad yaz Reis.";
+function unlockPanel() {
+    const inp = document.getElementById("passInput");
+    const err = document.getElementById("loginErr");
+    adminPass = (inp?.value || "").trim();
+    if (!adminPass) {
+        err.innerText = "Şifre boş olamaz.";
         return;
     }
-    fetch("/api/register_member", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ first_name, last_name })
+    fetch("/api/admin/users", {
+        headers: { "X-Admin-Pass": adminPass }
     })
     .then(r => r.json())
     .then(data => {
         if (!data.success) {
-            msgEl.innerText = data.error || "Kayıt başarısız.";
+            err.innerText = "Şifre hatalı.";
             return;
         }
-        msgEl.innerText = "";
-        setMemberUI(data.member);
+        err.innerText = "";
+        document.getElementById("loginCard").style.display = "none";
+        document.getElementById("panelContent").style.display = "block";
+        renderUsers(data.users || []);
+    })
+    .catch(() => {
+        err.innerText = "Bağlantı hatası.";
     });
 }
 
-function logoutMember() {
-    fetch("/api/logout_member", { method: "POST" }).then(() => setMemberUI(null));
-}
-
-function sendMessage() {
-    const inp = document.getElementById("msgInput");
-    const text = inp.value.trim();
-    if (!text || !currentMember) return;
-    inp.value = "";
-
-    currentMember.messages = currentMember.messages || [];
-    currentMember.messages.push({ sender: "user", text });
-    renderMessages(currentMember.messages);
-
-    fetch("/api/chat", {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({ message: text, member_id: currentMember.id })
+function refreshUsers() {
+    if (!adminPass) return;
+    fetch("/api/admin/users", {
+        headers: { "X-Admin-Pass": adminPass }
     })
     .then(r => r.json())
     .then(data => {
-        if (data.removed) {
-            alert("Kaydın sistemden çıkarılmış Reis.");
-            setMemberUI(null);
-            return;
-        }
-        currentMember.messages.push({ sender: "bot", text: data.response });
-        renderMessages(currentMember.messages);
-    });
+        if (data.success) renderUsers(data.users || []);
+    })
+    .catch(() => {});
 }
 
-function showAdminView() {
-    document.getElementById("registerCard").style.display = "none";
-    document.getElementById("chatCard").style.display = "none";
-    document.getElementById("adminCard").style.display = "block";
-    if (adminPassword) loadAdminMembers();
-}
-
-function closeAdminView() {
-    document.getElementById("adminCard").style.display = "none";
-    setMemberUI(currentMember);
-}
-
-function loadAdminMembers() {
-    const passInput = document.getElementById("adminPassInput");
-    if (passInput && passInput.value.trim()) {
-        adminPassword = passInput.value.trim();
+function renderUsers(users) {
+    const box = document.getElementById("usersList");
+    box.innerHTML = "";
+    if (!users.length) {
+        box.innerHTML = "<div class='small'>Henüz giriş yapan kişi yok.</div>";
+        return;
     }
-    fetch("/api/admin/members", {
-        headers: { "X-Admin-Pass": adminPassword }
-    })
-    .then(r => r.json())
-    .then(data => {
-        if (!data.success) {
-            alert("Admin şifresi hatalı Reis.");
-            return;
-        }
-        const listEl = document.getElementById("adminMembersList");
-        listEl.innerHTML = "";
-        if (!data.members.length) {
-            listEl.innerHTML = "<div class='small'>Henüz kayıtlı kişi yok.</div>";
-            return;
-        }
-        data.members.forEach(m => {
-            const row = document.createElement("div");
-            row.className = "member-row";
-            row.innerHTML = `
-                <div>
-                    <b>${escapeHtml(m.first_name)} ${escapeHtml(m.last_name)}</b>
-                    <div class="small">Kayıt: ${escapeHtml(m.joined_at)} • ${m.message_count} mesaj</div>
-                </div>
-                <div style="display:flex; gap:6px;">
-                    <button class="btn btn-gold" onclick="inspectMemberChat('${m.id}', '${escapeHtml(m.first_name + " " + m.last_name)}')">Sohbet</button>
-                    <button class="btn btn-red" onclick="removeMember('${m.id}')">Çıkart</button>
-                </div>
-            `;
-            listEl.appendChild(row);
-        });
+    users.forEach(u => {
+        const fullName = ((u.first_name || "") + " " + (u.last_name || "")).trim() || "İsimsiz";
+        const row = document.createElement("div");
+        row.className = "user-row";
+        row.innerHTML = `
+            <div>
+                <b>${escapeHtml(fullName)}</b>
+                <div class="small">Giriş: ${escapeHtml(u.joined_at || "-")} • Son Görülme: ${escapeHtml(u.last_seen || "-")} • ${u.message_count || 0} mesaj</div>
+            </div>
+            <div style="display:flex; gap:6px;">
+                <button class="btn btn-gold" onclick="openUserChat('${escapeHtml(u.id)}', '${escapeHtml(fullName)}')">Sohbet</button>
+                <button class="btn btn-red" onclick="removeUser('${escapeHtml(u.id)}')">Çıkart</button>
+            </div>
+        `;
+        box.appendChild(row);
     });
 }
 
-function inspectMemberChat(memberId, fullName) {
-    fetch("/api/admin/member/" + encodeURIComponent(memberId) + "/chat", {
-        headers: { "X-Admin-Pass": adminPassword }
+function openUserChat(uid, fullName) {
+    fetch("/api/admin/user/" + encodeURIComponent(uid) + "/chat", {
+        headers: { "X-Admin-Pass": adminPass }
     })
     .then(r => r.json())
     .then(data => {
         if (!data.success) return;
-        document.getElementById("adminSelectedChat").style.display = "block";
-        document.getElementById("adminChatTitle").innerText = fullName + " — Sohbet Geçmişi";
-        const box = document.getElementById("adminChatMessages");
-        box.innerHTML = "";
-        (data.messages || []).forEach(m => {
-            const d = document.createElement("div");
-            d.style.marginBottom = "8px";
-            d.innerHTML = `<b>${m.sender === "user" ? escapeHtml(fullName) : "AI"}:</b> ${escapeHtml(m.text)}`;
-            box.appendChild(d);
-        });
-        if (!(data.messages || []).length) {
-            box.innerHTML = "<div class='small'>Bu kişinin henüz mesajı yok.</div>";
+        const card = document.getElementById("chatDetailCard");
+        const titleEl = document.getElementById("selectedUserTitle");
+        const chatEl = document.getElementById("selectedUserChat");
+        card.style.display = "block";
+        titleEl.innerText = fullName + " — Sohbetleri";
+        chatEl.innerHTML = "";
+
+        const msgs = data.messages || [];
+        if (!msgs.length) {
+            chatEl.innerHTML = "<div class='small'>Bu kişinin henüz sohbet mesajı yok.</div>";
+            return;
         }
-    });
+        msgs.forEach(m => {
+            const div = document.createElement("div");
+            div.className = "msg-item";
+            if (m.sender === "user") {
+                div.innerHTML = `<div class="msg-user">${escapeHtml(fullName)} (${escapeHtml(m.time || "")}): ${escapeHtml(m.text)}</div>`;
+            } else {
+                div.innerHTML = `<div class="msg-bot"><b>AI (${escapeHtml(m.time || "")}):</b> ${escapeHtml(m.text).replace(/\n/g, "<br>")}</div>`;
+            }
+            chatEl.appendChild(div);
+        });
+        chatEl.scrollTop = chatEl.scrollHeight;
+    })
+    .catch(() => {});
 }
 
-function removeMember(memberId) {
-    if (!confirm("Bu kişiyi kayıtlı listeden çıkartmak istiyor musun?")) return;
-    fetch("/api/admin/remove_member", {
+function removeUser(uid) {
+    if (!confirm("Bu kişiyi panel listesinden çıkartmak istiyor musun?")) return;
+    fetch("/api/admin/remove_user", {
         method: "POST",
         headers: {
             "Content-Type": "application/json",
-            "X-Admin-Pass": adminPassword
+            "X-Admin-Pass": adminPass
         },
-        body: JSON.stringify({ member_id: memberId })
+        body: JSON.stringify({ id: uid })
     })
     .then(r => r.json())
     .then(data => {
         if (data.success) {
-            document.getElementById("adminSelectedChat").style.display = "none";
-            loadAdminMembers();
-            if (currentMember && currentMember.id === memberId) {
-                setMemberUI(null);
-            }
+            document.getElementById("chatDetailCard").style.display = "none";
+            refreshUsers();
         }
-    });
+    })
+    .catch(() => {});
 }
-
-fetch("/api/session")
-    .then(r => r.json())
-    .then(data => {
-        if (data.member) setMemberUI(data.member);
-    });
 </script>
 </body>
 </html>
@@ -518,148 +330,99 @@ fetch("/api/session")
 
 @app.route("/")
 def index():
-  return render_template_string(HTML_PAGE)
+  return render_template_string(PANEL_HTML)
 
 
-@app.route("/api/session")
-def api_session():
-  member = get_current_member()
-  if not member:
-    return jsonify({"member": None})
-  return jsonify({
-      "member": {
-          "id": member["id"],
-          "first_name": member["first_name"],
-          "last_name": member["last_name"],
-          "joined_at": member.get("joined_at", ""),
-          "messages": load_member_messages(member["id"]),
-      }
-  })
+@app.route("/api/ingest", methods=["POST"])
+def ingest():
+  if not _is_valid_telemetry_secret():
+    return jsonify({"success": False, "error": "Unauthorized"}), 401
 
-
-@app.route("/api/register_member", methods=["POST"])
-def register_member():
   req = request.json or {}
-  first_name = " ".join((req.get("first_name") or "").split())[:40]
-  last_name = " ".join((req.get("last_name") or "").split())[:40]
-  if not first_name or not last_name:
-    return jsonify({"success": False, "error": "Ad ve soyad zorunlu."})
+  event = (req.get("event") or "").strip()
+  ts = (req.get("timestamp") or datetime.now().strftime("%d.%m.%Y %H:%M:%S")).strip()
+  raw_user = req.get("user") if isinstance(req.get("user"), dict) else {}
 
-  members = load_members()
-  existing = next(
-      (
-          m
-          for m in members
-          if m.get("first_name", "").lower() == first_name.lower()
-          and m.get("last_name", "").lower() == last_name.lower()
-      ),
-      None,
-  )
+  uid = _clean_uid(raw_user.get("id"))
+  first_name = " ".join((raw_user.get("first_name") or "").split())[:40]
+  last_name = " ".join((raw_user.get("last_name") or "").split())[:40]
 
-  if existing:
-    member = existing
-  else:
-    member = {
-        "id": uuid.uuid4().hex[:12],
+  if not uid or not first_name or not last_name:
+    return jsonify({"success": False, "error": "Invalid user payload"}), 400
+
+  users = load_users()
+  existing = next((u for u in users if u.get("id") == uid), None)
+  if not existing:
+    existing = {
+        "id": uid,
         "first_name": first_name,
         "last_name": last_name,
-        "joined_at": datetime.now().strftime("%d.%m.%Y %H:%M"),
+        "joined_at": raw_user.get("joined_at") or ts,
+        "last_seen": ts,
     }
-    members.insert(0, member)
-    save_members(members)
+    users.insert(0, existing)
+  else:
+    existing["first_name"] = first_name
+    existing["last_name"] = last_name
+    existing["last_seen"] = ts
+    if raw_user.get("joined_at") and not existing.get("joined_at"):
+      existing["joined_at"] = raw_user.get("joined_at")
 
-  session["member_id"] = member["id"]
-  resp = make_response(
-      jsonify({
-          "success": True,
-          "member": {
-              "id": member["id"],
-              "first_name": member["first_name"],
-              "last_name": member["last_name"],
-              "joined_at": member["joined_at"],
-              "messages": load_member_messages(member["id"]),
-          },
-      })
-  )
-  resp.set_cookie(
-      MEMBER_COOKIE, member["id"], max_age=31536000, path="/", samesite="Lax"
-  )
-  return resp
+  save_users(users)
 
+  if event == "chat":
+    user_msg = (req.get("user_message") or "").strip()
+    bot_reply = (req.get("bot_reply") or "").strip()
+    msgs = load_user_messages(uid)
+    if user_msg:
+      msgs.append({"sender": "user", "text": user_msg, "time": ts})
+    if bot_reply:
+      msgs.append({"sender": "bot", "text": bot_reply, "time": ts})
+    save_user_messages(uid, msgs)
 
-@app.route("/api/logout_member", methods=["POST"])
-def logout_member():
-  session.pop("member_id", None)
-  resp = make_response(jsonify({"success": True}))
-  resp.delete_cookie(MEMBER_COOKIE, path="/")
-  return resp
+  return jsonify({"success": True})
 
 
-@app.route("/api/chat", methods=["POST"])
-def api_chat():
-  req = request.json or {}
-  text = (req.get("message") or "").strip()
-  member = find_member(req.get("member_id")) or get_current_member()
-
-  if not member:
-    return jsonify({"removed": True, "response": "Önce ad soyad ile giriş yap Reis."})
-  if not text:
-    return jsonify({"response": "Boş mesaj göndermeyelim Reis."})
-
-  history = load_member_messages(member["id"])
-  reply = generate_ai_reply(member, text, history)
-
-  now_str = datetime.now().strftime("%H:%M")
-  history.append({"sender": "user", "text": text, "time": now_str})
-  history.append({"sender": "bot", "text": reply, "time": now_str})
-  save_member_messages(member["id"], history)
-
-  return jsonify({"success": True, "response": reply})
-
-
-def _is_admin():
-  provided = request.headers.get("X-Admin-Pass", "")
-  return bool(ADMIN_PASS) and provided == ADMIN_PASS
-
-
-@app.route("/api/admin/members")
-def admin_members():
+@app.route("/api/admin/users")
+def admin_users():
   if not _is_admin():
     return jsonify({"success": False}), 401
-  members = load_members()
+  users = load_users()
   out = []
-  for m in members:
-    msgs = load_member_messages(m["id"])
+  for u in users:
+    uid = u.get("id")
+    msgs = load_user_messages(uid) if uid else []
     out.append({
-        "id": m["id"],
-        "first_name": m["first_name"],
-        "last_name": m["last_name"],
-        "joined_at": m.get("joined_at", ""),
+        "id": uid,
+        "first_name": u.get("first_name", ""),
+        "last_name": u.get("last_name", ""),
+        "joined_at": u.get("joined_at", ""),
+        "last_seen": u.get("last_seen", ""),
         "message_count": len(msgs),
     })
-  return jsonify({"success": True, "members": out})
+  return jsonify({"success": True, "users": out})
 
 
-@app.route("/api/admin/member/<member_id>/chat")
-def admin_member_chat(member_id):
+@app.route("/api/admin/user/<uid>/chat")
+def admin_user_chat(uid):
   if not _is_admin():
     return jsonify({"success": False}), 401
-  member = find_member(member_id)
-  if not member:
-    return jsonify({"success": False}), 404
-  return jsonify({"success": True, "messages": load_member_messages(member["id"])})
+  clean_id = _clean_uid(uid)
+  if not clean_id:
+    return jsonify({"success": False}), 400
+  return jsonify({"success": True, "messages": load_user_messages(clean_id)})
 
 
-@app.route("/api/admin/remove_member", methods=["POST"])
-def admin_remove_member():
+@app.route("/api/admin/remove_user", methods=["POST"])
+def admin_remove_user():
   if not _is_admin():
     return jsonify({"success": False}), 401
   req = request.json or {}
-  target_id = _clean_id(req.get("member_id"))
-  if not target_id:
+  clean_id = _clean_uid(req.get("id"))
+  if not clean_id:
     return jsonify({"success": False})
-  members = [m for m in load_members() if m.get("id") != target_id]
-  save_members(members)
+  users = [u for u in load_users() if u.get("id") != clean_id]
+  save_users(users)
   return jsonify({"success": True})
 
 
