@@ -58,6 +58,19 @@ def is_authorized(req) -> bool:
     )
 
 
+def extract_full_name(payload: dict, user_info: dict, fallback_id: str) -> str:
+    first_last = f"{user_info.get('first_name', '')} {user_info.get('last_name', '')}".strip()
+    top_first_last = f"{payload.get('first_name', '')} {payload.get('last_name', '')}".strip()
+    return str(
+        payload.get("name")
+        or payload.get("user_name")
+        or user_info.get("name")
+        or first_last
+        or top_first_last
+        or fallback_id
+    ).strip()
+
+
 @app.route("/health")
 def health():
     return jsonify({"ok": True}), 200
@@ -168,26 +181,31 @@ def ingest():
     user_id = str(
         payload.get("user_id")
         or user_info.get("id")
+        or user_info.get("first_name")
         or payload.get("name")
-        or user_info.get("name")
         or "anonymous"
     ).strip()
 
-    name = str(
-        payload.get("name")
-        or payload.get("user_name")
-        or user_info.get("name")
-        or user_id
-    ).strip()
+    name = extract_full_name(payload, user_info, user_id)
 
     event_type = str(
         payload.get("event") or payload.get("type") or "activity"
     ).strip()
-    message = (
-        payload.get("message")
-        or payload.get("text")
-        or payload.get("prompt")
+
+    raw_message = (
+        payload.get("user_message")
+        if payload.get("user_message") is not None
+        else (
+            payload.get("message")
+            if payload.get("message") is not None
+            else (
+                payload.get("text")
+                if payload.get("text") is not None
+                else payload.get("prompt")
+            )
+        )
     )
+    message = str(raw_message).strip() if raw_message is not None else ""
 
     with FILE_LOCK:
         data = load_data()
@@ -203,12 +221,16 @@ def ingest():
             "last_seen": now,
         })
 
-        existing["name"] = name or existing.get("name") or user_id
+        if name and name != user_id:
+            existing["name"] = name
+        elif not existing.get("name"):
+            existing["name"] = name
+
         existing["event"] = event_type
         existing["last_seen"] = str(payload.get("timestamp") or now)
 
-        if message is not None and str(message) != "":
-            existing["last_message"] = str(message)
+        if message != "":
+            existing["last_message"] = message
             existing["message_count"] = int(existing.get("message_count", 0)) + 1
 
         users[user_id] = existing
@@ -218,7 +240,7 @@ def ingest():
             "user_id": user_id,
             "name": existing["name"],
             "event": event_type,
-            "message": str(message) if message is not None and str(message) != "" else None,
+            "message": message if message != "" else None,
         })
         data["events"] = data["events"][-200:]
 
