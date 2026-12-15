@@ -10,20 +10,62 @@ DATA_FILE = os.path.join(
     os.environ.get("STORAGE_DIR", os.getcwd()), "admin_telemetry_store.json"
 )
 
+# Kodu yenilediginde eski kullanicilarin kaybolmamasi icin buraya ekleyebilirsin
+INITIAL_USERS = {
+    "muhammed_ali_doner": {
+        "id": "muhammed_ali_doner",
+        "first_name": "Muhammed ali",
+        "last_name": "Döner",
+        "last_event": "chat",
+        "last_message": "Benim adım ne ?",
+        "message_count": 2,
+        "last_seen": "15.12.2026 11:47:49",
+        "banned": False,
+        "messages": [
+            {
+                "sender": "user",
+                "text": "Benim adım ne ?",
+                "timestamp": "15.12.2026 11:47:49",
+            }
+        ],
+    }
+}
+
+
+def merge_seed_users(store):
+  users = store.setdefault("users", {})
+  banned_set = set(store.get("banned_ids", []))
+  changed = False
+  for uid, seed_u in INITIAL_USERS.items():
+    if uid not in users:
+      users[uid] = json.loads(json.dumps(seed_u, ensure_ascii=False))
+      if users[uid].get("banned"):
+        banned_set.add(uid)
+      changed = True
+  store["banned_ids"] = sorted(banned_set)
+  return changed
+
 
 def load_store():
   if not os.path.exists(DATA_FILE):
-    return {"users": {}, "banned_ids": []}
+    store = {"users": {}, "banned_ids": []}
+    merge_seed_users(store)
+    save_store(store)
+    return store
   try:
     with open(DATA_FILE, "r", encoding="utf-8") as f:
       data = json.load(f)
     if isinstance(data, dict):
       data.setdefault("users", {})
       data.setdefault("banned_ids", [])
+      if merge_seed_users(data):
+        save_store(data)
       return data
   except Exception:
     pass
-  return {"users": {}, "banned_ids": []}
+  store = {"users": {}, "banned_ids": []}
+  merge_seed_users(store)
+  return store
 
 
 def save_store(store):
