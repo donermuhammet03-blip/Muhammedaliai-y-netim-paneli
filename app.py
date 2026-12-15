@@ -126,6 +126,36 @@ def is_admin_authorized():
   return auth_pw == PANEL_PASSWORD
 
 
+def _norm_name(u):
+  if not isinstance(u, dict):
+    return ""
+  full = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip() or str(
+      u.get("name") or ""
+  ).strip()
+  return " ".join(full.lower().split())
+
+
+def is_uid_or_user_banned(uid, store):
+  users = store.get("users", {})
+  banned_set = set(store.get("banned_ids", []))
+  clean_uid = str(uid or "").strip()
+  if not clean_uid:
+    return False
+  if clean_uid in banned_set:
+    return True
+  target_u = users.get(clean_uid)
+  if target_u and target_u.get("banned"):
+    return True
+  target_norm = _norm_name(target_u)
+  if target_norm:
+    for other_uid, other_u in users.items():
+      if _norm_name(other_u) == target_norm and (
+          other_uid in banned_set or other_u.get("banned")
+      ):
+        return True
+  return False
+
+
 ADMIN_HTML = r"""<!DOCTYPE html>
 <html lang="tr">
 <head>
@@ -159,7 +189,6 @@ ADMIN_HTML = r"""<!DOCTYPE html>
             opacity: 0.36;
         }
 
-        /* Giriş Şifre Ekranı (İlk Açılışta Tek Görünen Alan) */
         #lockScreen {
             position: fixed;
             inset: 0;
@@ -199,9 +228,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
             font-size: 14px;
             outline: none;
         }
-        .lock-input:focus {
-            border-color: #00ff66;
-        }
+        .lock-input:focus { border-color: #00ff66; }
         .lock-btn {
             width: 100%;
             padding: 11px 14px;
@@ -220,7 +247,6 @@ ADMIN_HTML = r"""<!DOCTYPE html>
             text-align: center;
         }
 
-        /* Panel İçeriği (Şifre Doğrulanana Kadar Gizli) */
         .panel-wrapper {
             display: none;
             position: relative;
@@ -228,9 +254,7 @@ ADMIN_HTML = r"""<!DOCTYPE html>
             max-width: 1200px;
             margin: 0 auto;
         }
-        body.unlocked .panel-wrapper {
-            display: block;
-        }
+        body.unlocked .panel-wrapper { display: block; }
 
         .top-bar {
             display: flex;
@@ -305,7 +329,6 @@ ADMIN_HTML = r"""<!DOCTYPE html>
         }
         .actions { display: flex; gap: 6px; flex-wrap: wrap; }
 
-        /* Normal Muhammed Ali AI Sohbet Penceresi */
         #chatModal {
             display: none;
             position: fixed;
@@ -818,10 +841,14 @@ def api_ingest():
           {"sender": "bot", "text": bot_reply, "timestamp": now_str}
       )
 
-  existing["banned"] = uid in banned_set
+  is_banned_now = is_uid_or_user_banned(uid, store)
+  if is_banned_now:
+    banned_set.add(uid)
+    store["banned_ids"] = sorted(banned_set)
+  existing["banned"] = is_banned_now
   users[uid] = existing
   save_store(store)
-  return jsonify({"ok": True, "banned": uid in banned_set}), 200
+  return jsonify({"ok": True, "banned": is_banned_now}), 200
 
 
 @app.route("/api/admin/users")
@@ -829,12 +856,11 @@ def api_admin_users():
   if not is_admin_authorized():
     return jsonify({"error": "Unauthorized"}), 401
   store = load_store()
-  banned_set = set(store.get("banned_ids", []))
   out = []
   for uid, u in store.get("users", {}).items():
     row = dict(u)
     row["id"] = uid
-    row["banned"] = uid in banned_set
+    row["banned"] = is_uid_or_user_banned(uid, store)
     out.append(row)
   out.sort(key=lambda x: str(x.get("last_seen", "")), reverse=True)
   return jsonify(out), 200
@@ -878,14 +904,25 @@ def api_admin_ban_user(user_id):
   req = request.json or {}
   banned = bool(req.get("banned", True))
   store = load_store()
+  users = store.setdefault("users", {})
   banned_set = set(store.get("banned_ids", []))
+
+  target_norm = _norm_name(users.get(user_id))
+  matching_ids = {user_id}
+  if target_norm:
+    for uid_item, u_item in users.items():
+      if _norm_name(u_item) == target_norm:
+        matching_ids.add(uid_item)
+
   if banned:
-    banned_set.add(user_id)
+    banned_set.update(matching_ids)
   else:
-    banned_set.discard(user_id)
+    banned_set.difference_update(matching_ids)
+
   store["banned_ids"] = sorted(banned_set)
-  if user_id in store.get("users", {}):
-    store["users"][user_id]["banned"] = banned
+  for uid_item in matching_ids:
+    if uid_item in users:
+      users[uid_item]["banned"] = banned
   save_store(store)
   return jsonify({"ok": True, "user_id": user_id, "banned": banned}), 200
 
@@ -893,7 +930,7 @@ def api_admin_ban_user(user_id):
 @app.route("/api/check-ban/<user_id>")
 def api_check_ban(user_id):
   store = load_store()
-  banned = user_id in set(store.get("banned_ids", []))
+  banned = is_uid_or_user_banned(user_id, store)
   return jsonify({"user_id": user_id, "banned": banned}), 200
 
 
